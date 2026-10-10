@@ -1002,7 +1002,34 @@ public class SqliteExporter
 
                 Lap("circuits");
                 // Event types
+                // A controller's datapoints are the ones its link table names plus the ones its own
+                // menus list. The two disagree: for 150 controllers the menus hold datapoints the
+                // link table leaves out, among them values the controllers answer for. A menu entry
+                // that is only a second definition of a field already covered (same address, same
+                // bytes and bits), by the link table or by an earlier menu entry, is left out, so a
+                // value never appears twice.
                 var eventTypeIdSet = (eventTypeIdsByDataPointType.GetValueOrDefault(foundDataPoint.Id) ?? new List<int>()).ToHashSet();
+                (string, string, string, string)? FieldOf(int eventTypeId)
+                {
+                    if (!eventTypesById.TryGetValue(eventTypeId, out var et)) return null;
+                    var dto = DtoFor(et);
+                    if (dto == null) return null;
+                    var d = Decode(dto);
+                    if (string.IsNullOrWhiteSpace(d.Address)) return null;
+                    return (d.Address, d.BytePosition, d.BitPosition, d.BitLength);
+                }
+                var linkedFields = eventTypeIdSet.Select(FieldOf).OfType<(string, string, string, string)>().ToHashSet();
+                // In table order, so that of two menu entries for one field the same one wins on
+                // every build.
+                var menuLinks = familyGroupIds.SelectMany(gid => groupLinksByGroup[gid])
+                    .OrderBy(l => l.row).Select(l => l.link.EventTypeId);
+                foreach (var eventTypeId in menuLinks)
+                {
+                    if (eventTypeIdSet.Contains(eventTypeId)) continue;
+                    var field = FieldOf(eventTypeId);
+                    if (field != null && !linkedFields.Add(field.Value)) continue;
+                    eventTypeIdSet.Add(eventTypeId);
+                }
                 var eventTypeList = allEventTypes.Where(a => eventTypeIdSet.Contains(a.Id)).ToList();
 
                 Lap("event type queries");
