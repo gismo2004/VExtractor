@@ -1534,6 +1534,8 @@ public class SqliteExporter
     ///   2  fa_error_codes, the fault texts of the burner automats
     ///   3  display_condition_groups and display_conditions.group_id: rules as the trees of
     ///      all/any groups they are, and every comparison operator
+    ///   4  real enum keys; default_value, value_type, quick_check, role and the gateway columns
+    ///      on datapoint_defs; event_optimisation on devices
     /// </summary>
     public const int CatalogSchemaVersion = 4;
 
