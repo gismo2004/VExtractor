@@ -22,26 +22,19 @@ public static class SourceLoader
     public static void Load(string xmlPath, string sqlitePath)
     {
         Console.WriteLine($"Reading definitions from {xmlPath} ...");
-        var dataSet = new DataSet { EnforceConstraints = false };
+        var dataSets = new List<DataSet>();
         using (var reader = XmlReader.Create(xmlPath, new XmlReaderSettings { IgnoreWhitespace = true }))
         {
-            // The file is a wrapper around the dataset, which in turn holds its schema first
-            // and its rows second, as a diffgram. The two parts are read separately: the
-            // schema defines the tables, the diffgram fills them.
             if (!reader.ReadToDescendant("ECNDataSet"))
                 throw new InvalidDataException("No ECNDataSet element in the definition file");
-            if (!reader.ReadToDescendant("schema", "http://www.w3.org/2001/XMLSchema"))
-                throw new InvalidDataException("No inline schema in the definition file");
-            using (var schema = reader.ReadSubtree())
-                dataSet.ReadXmlSchema(schema);
-            reader.Skip();
-            while (reader.NodeType != XmlNodeType.Element && reader.Read()) { }
-            if (reader.LocalName != "diffgram")
-                throw new InvalidDataException($"Expected a diffgram after the schema, found {reader.LocalName}");
-            using (var rows = reader.ReadSubtree())
-                dataSet.ReadXml(rows, XmlReadMode.DiffGram);
+            dataSets.Add(ReadDataSet(reader));
+            // The second dataset holds what the first has no room for, the role names among it.
+            // An older installer may not have it.
+            if (reader.ReadToFollowing("DocumentServerDataSet"))
+                dataSets.Add(ReadDataSet(reader));
         }
-        Console.WriteLine($"  {dataSet.Tables.Count} tables, {dataSet.Tables.Cast<DataTable>().Sum(t => t.Rows.Count)} rows");
+        var tables = dataSets.SelectMany(d => d.Tables.Cast<DataTable>()).ToList();
+        Console.WriteLine($"  {tables.Count} tables, {tables.Sum(t => t.Rows.Count)} rows");
 
         if (File.Exists(sqlitePath)) File.Delete(sqlitePath);
         using var connection = new SqliteConnection($"Data Source={sqlitePath}");
@@ -52,7 +45,7 @@ public static class SourceLoader
             pragma.ExecuteNonQuery();
         }
 
-        foreach (DataTable table in dataSet.Tables)
+        foreach (var table in tables)
         {
             if (table.Rows.Count == 0) continue;
             using var transaction = connection.BeginTransaction();
@@ -89,6 +82,27 @@ public static class SourceLoader
         }
         AlignWithModel(connection, sqlitePath);
         Console.WriteLine($"Source database written to {sqlitePath}");
+    }
+
+    /// <summary>
+    /// Read one dataset, with the reader on its element. It holds its schema first and its rows
+    /// second, as a diffgram. The two parts are read separately: the schema defines the tables,
+    /// the diffgram fills them.
+    /// </summary>
+    private static DataSet ReadDataSet(XmlReader reader)
+    {
+        var dataSet = new DataSet { EnforceConstraints = false };
+        if (!reader.ReadToDescendant("schema", "http://www.w3.org/2001/XMLSchema"))
+            throw new InvalidDataException("No inline schema in the definition file");
+        using (var schema = reader.ReadSubtree())
+            dataSet.ReadXmlSchema(schema);
+        reader.Skip();
+        while (reader.NodeType != XmlNodeType.Element && reader.Read()) { }
+        if (reader.LocalName != "diffgram")
+            throw new InvalidDataException($"Expected a diffgram after the schema, found {reader.LocalName}");
+        using (var rows = reader.ReadSubtree())
+            dataSet.ReadXml(rows, XmlReadMode.DiffGram);
+        return dataSet;
     }
 
     /// <summary>

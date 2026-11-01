@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
+using System.Data;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -129,7 +130,7 @@ public class SqliteExporter
         foreach (var ecnTableExtensionValue in extensionValues)
         {
             _ = resultClassNames.TryGetValue(ecnTableExtensionValue.RefId, out var fieldName);
-            fieldName = fieldName?.Split('.').Last();
+            fieldName = fieldName?.Split('.').Last().Replace('-', '_');
             if (fieldName == null || !AdditionalDataProperties.TryGetValue(fieldName, out var property)) continue;
 
             var convertedValue = Convert.ChangeType(DataHelper.Deserialize(ecnTableExtensionValue.InternalValue),
@@ -138,6 +139,40 @@ public class SqliteExporter
         }
 
         return result;
+    }
+
+    private static string? NullIfEmpty(string? value) => string.IsNullOrWhiteSpace(value) ? null : value;
+
+    /// <summary>A gateway's listing of a datapoint: its object type, '' without one, NULL when not listed.</summary>
+    private static string? GatewayObject(string? listed, string? objectType) =>
+        bool.TryParse(listed, out var isListed) && isListed ? objectType ?? "" : null;
+
+    /// <summary>
+    /// The stated factory value, or NULL for the placeholders that stand in for "none": an empty
+    /// date, a dash, a time of 0, and a 0 its own limits rule out. Numbers get a decimal point,
+    /// the source writes them either way.
+    /// </summary>
+    private static string? CleanDefault(EcnEventType eventType, double? min, double? max)
+    {
+        var value = eventType.DefaultValue?.Trim();
+        if (string.IsNullOrEmpty(value) || value == "--" || value == "01.01.1970") return null;
+        if (value == "0" && eventType.Conversion == "Time53") return null;
+        var dotted = value.Replace(',', '.');
+        if (!double.TryParse(dotted, NumberStyles.Float, CultureInfo.InvariantCulture, out var number)) return value;
+        if (number == 0 && !eventType.EnumType && (number < min || number > max)) return null;
+        return dotted;
+    }
+
+    /// <summary>The role name of each datapoint that has one, by event type.</summary>
+    private static Dictionary<int, string> LoadRoleNames(VDataBase vDb)
+    {
+        var names = new Dictionary<int, string>();
+        using var command = vDb.Database.GetDbConnection().CreateCommand();
+        command.CommandText = "SELECT EventTypeId, VIAAddress FROM vsmEventTypeExtension WHERE VIAAddress IS NOT NULL AND VIAAddress <> ''";
+        if (command.Connection!.State != ConnectionState.Open) command.Connection.Open();
+        using var reader = command.ExecuteReader();
+        while (reader.Read()) names[reader.GetInt32(0)] = reader.GetString(1);
+        return names;
     }
 
     /// <summary>
@@ -162,6 +197,8 @@ public class SqliteExporter
         public int? F0;
         public int? F0Till;
         public int? ControllerType;
+        public int? EventOptimisation;
+        public string? EventOptimisationExceptions;
         public int? ErrorType;
     }
 
@@ -171,6 +208,8 @@ public class SqliteExporter
     private const int RefIdentExtTill = 8;
     private const int RefControllerType = 47;
     private const int RefErrorType = 60;
+    private const int RefEventOptimisation = 46;
+    private const int RefEventOptimisationExceptions = 51;
     private const int RefF0 = 318;
     private const int RefF0Till = 319;
 
@@ -211,7 +250,8 @@ public class SqliteExporter
             : identifiers!.Select(i => i.Trim().ToUpperInvariant()).ToHashSet();
 
         var refIds = new[] { RefIdentification, RefIdentExt, RefIdentExtTill,
-                             RefControllerType, RefErrorType, RefF0, RefF0Till };
+                             RefControllerType, RefErrorType, RefF0, RefF0Till,
+                             RefEventOptimisation, RefEventOptimisationExceptions };
         var ext = vDb.EcnTableExtensionValues.AsNoTracking()
             .Where(v => refIds.Contains(v.RefId))
             .ToList()
@@ -256,6 +296,8 @@ public class SqliteExporter
                 F0 = Int(fields, RefF0),
                 F0Till = Int(fields, RefF0Till),
                 ControllerType = Int(fields, RefControllerType),
+                EventOptimisation = Int(fields, RefEventOptimisation),
+                EventOptimisationExceptions = Str(fields, RefEventOptimisationExceptions),
                 ErrorType = Int(fields, RefErrorType),
             });
         }
@@ -494,7 +536,11 @@ public class SqliteExporter
                     f0 INTEGER,
                     f0_till INTEGER,
                     controller_type INTEGER,
-                    error_type INTEGER
+                    error_type INTEGER,
+                    -- 1 forbids reading neighbouring addresses in one telegram; the exceptions
+                    -- name datapoints that take no part either way.
+                    event_optimisation INTEGER,
+                    event_optimisation_exceptions TEXT
                 );
                 CREATE INDEX idx_devices_system_id ON devices(system_id);
 
@@ -574,7 +620,25 @@ public class SqliteExporter
                     -- NULL for datapoints that are not weekly programmes. These exist so that the
                     -- reader never has to know how the source names its texts.
                     level_text_stem TEXT,
-                    level_text_stem_dp TEXT
+                    level_text_stem_dp TEXT,
+                    -- Factory value in the shown unit, decimal point; NULL when none is stated.
+                    default_value TEXT,
+                    -- Float takes decimals, Int whole numbers. This, not stepping, is what the
+                    -- vendor's input field goes by.
+                    value_type TEXT,
+                    -- In the vendor's quick check, its short list of what to look at on a device.
+                    quick_check INTEGER NOT NULL DEFAULT 0,
+                    -- Stable name of what the datapoint is, across controllers.
+                    role TEXT,
+                    -- The vendor's own list of what a gateway exposes, with the object type where
+                    -- it names one (AV, HO, ...). '' means listed without a type, NULL not listed.
+                    bacnet_object TEXT,
+                    modbus_object TEXT,
+                    knx_object TEXT,
+                    lon_object TEXT,
+                    -- KNX datapoint type (main.sub) and how the gateway converts it.
+                    knx_dpt TEXT,
+                    knx_conversion TEXT
                 );
 
                 -- Which controller exposes which datapoint, plus the two attributes that are
@@ -603,7 +667,10 @@ public class SqliteExporter
                        d.conversion, d.unit, dd.tier, dd.circuit, d.entity_kind, d.parameter_type,
                        d.min_value, d.max_value, d.stepping, d.fc_read, d.fc_write, d.prefix_read,
                        d.block_factor, d.sdk_data_type, d.conversion_factor, d.conversion_offset,
-                       d.priority, d.mapping_type, d.level_text_stem, d.level_text_stem_dp
+                       d.priority, d.mapping_type, d.level_text_stem, d.level_text_stem_dp,
+                       d.default_value, d.value_type, d.quick_check, d.role,
+                       d.bacnet_object, d.modbus_object, d.knx_object, d.lon_object,
+                       d.knx_dpt, d.knx_conversion
                 FROM device_datapoints dd
                 JOIN datapoint_defs d ON d.id = dd.datapoint_id;
 
@@ -684,6 +751,7 @@ public class SqliteExporter
         }
 
         var referencedTextKeys = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var roleNames = LoadRoleNames(vDb);
 
         // Where the time goes, per section of the controller loop. Printed when
         // VEXTRACTOR_PROFILE is set; costs nothing worth mentioning otherwise.
@@ -786,7 +854,9 @@ public class SqliteExporter
                 min_value, max_value, stepping,
                 fc_read, fc_write, prefix_read, block_factor,
                 sdk_data_type, conversion_factor, conversion_offset, priority,
-                mapping_type, level_text_stem, level_text_stem_dp
+                mapping_type, level_text_stem, level_text_stem_dp,
+                default_value, value_type, quick_check, role,
+                bacnet_object, modbus_object, knx_object, lon_object, knx_dpt, knx_conversion
             ) VALUES (
                 @id, @addr, @name, @nkey, @dkey,
                 @blen, @blklen, @bpos, @bstart, @bitlen,
@@ -794,7 +864,9 @@ public class SqliteExporter
                 @min, @max, @step,
                 @fcread, @fcwrite, @prefix, @blkfactor,
                 @sdktype, @cfactor, @coffset, @prio,
-                @maptype, @lvlstem, @lvlstemdp
+                @maptype, @lvlstem, @lvlstemdp,
+                @dflt, @vtype, @qcheck, @role,
+                @bacnet, @modbus, @knx, @lon, @knxdpt, @knxconv
             )";
             using var linkDatapoint = connection.CreateCommand();
             linkDatapoint.Transaction = tx;
@@ -880,6 +952,17 @@ public class SqliteExporter
                     mappingType, evTypeDto.EventType.Name, additionalData.Address);
                 Bind(cmd, "@lvlstem", levelStem);
                 Bind(cmd, "@lvlstemdp", levelStemDp);
+                Bind(cmd, "@dflt", CleanDefault(evTypeDto.EventType, lowerLimit, upperLimit));
+                Bind(cmd, "@vtype", NullIfEmpty(evTypeDto.EventValuesTypes?.FirstOrDefault()?.DataType));
+                Bind(cmd, "@qcheck", (additionalData.Option ?? "").Split(';').Contains("Schnellcheck") ? 1 : 0);
+                Bind(cmd, "@role", roleNames.GetValueOrDefault(etId));
+                Bind(cmd, "@bacnet", GatewayObject(additionalData.BACnet_Gateway, additionalData.BACnet_Gateway_Objekt));
+                Bind(cmd, "@modbus", GatewayObject(additionalData.MOD_Bus_Gateway, additionalData.MOD_Bus_Gateway_Objekt));
+                Bind(cmd, "@knx", GatewayObject(additionalData.KNX_Gateway, additionalData.KNX_Gateway_Objekt));
+                Bind(cmd, "@lon", GatewayObject(additionalData.LON_SNVT_Gateway, additionalData.LON_SNVT_Gateway_Objekt));
+                Bind(cmd, "@knxdpt", string.IsNullOrEmpty(additionalData.DPT_typ) || additionalData.DPT_typ == "0"
+                    ? null : $"{additionalData.DPT_typ}.{additionalData.DPT_sub}");
+                Bind(cmd, "@knxconv", NullIfEmpty(additionalData.KNX_Conversion));
                 cmd.ExecuteNonQuery();
 
                 // Enums belong to the definition, so they are written with it.
@@ -889,10 +972,13 @@ public class SqliteExporter
                     {
                         if (string.IsNullOrEmpty(evt.EnumReplaceValue)) continue;
                         var kv = GetEnumKeyValuePair(evt.EnumReplaceValue);
-                        if (kv.Key == -1) continue;
+                        // The stored value is EnumAddressValue. The number in the text key only
+                        // names the text: it is one off on some lists and hex on others.
+                        var enumKey = evt.EnumAddressValue ?? kv.Key;
+                        if (enumKey == -1) continue;
                         referencedTextKeys.Add(kv.Value);
                         Bind(insertEnum, "@etid", etId);
-                        Bind(insertEnum, "@vkey", kv.Key);
+                        Bind(insertEnum, "@vkey", enumKey);
                         Bind(insertEnum, "@tkey", kv.Value);
                         insertEnum.ExecuteNonQuery();
                     }
@@ -916,9 +1002,10 @@ public class SqliteExporter
                     cmd.Transaction = tx;
                     cmd.CommandText = @"INSERT OR REPLACE INTO devices
                         (id, system_id, model, name_key, identification, ident_ext, ident_ext_till,
-                         f0, f0_till, controller_type, error_type)
+                         f0, f0_till, controller_type, error_type,
+                         event_optimisation, event_optimisation_exceptions)
                         VALUES (@id, @sys_id, @model, @name_key, @ident, @ext, @exttill,
-                                @f0, @f0till, @ctype, @etype)";
+                                @f0, @f0till, @ctype, @etype, @evopt, @evoptex)";
                     cmd.Parameters.AddWithValue("@id", deviceId);
                     cmd.Parameters.AddWithValue("@sys_id", cleanId);
                     cmd.Parameters.AddWithValue("@model", foundDataPoint.Address);
@@ -929,6 +1016,8 @@ public class SqliteExporter
                     cmd.Parameters.AddWithValue("@f0", (object?)sel.F0 ?? DBNull.Value);
                     cmd.Parameters.AddWithValue("@f0till", (object?)sel.F0Till ?? DBNull.Value);
                     cmd.Parameters.AddWithValue("@ctype", (object?)sel.ControllerType ?? DBNull.Value);
+                    cmd.Parameters.AddWithValue("@evopt", (object?)sel.EventOptimisation ?? DBNull.Value);
+                    cmd.Parameters.AddWithValue("@evoptex", (object?)NullIfEmpty(sel.EventOptimisationExceptions) ?? DBNull.Value);
                     cmd.Parameters.AddWithValue("@etype", (object?)sel.ErrorType ?? DBNull.Value);
                     cmd.ExecuteNonQuery();
                 }
@@ -1446,7 +1535,7 @@ public class SqliteExporter
     ///   3  display_condition_groups and display_conditions.group_id: rules as the trees of
     ///      all/any groups they are, and every comparison operator
     /// </summary>
-    public const int CatalogSchemaVersion = 3;
+    public const int CatalogSchemaVersion = 4;
 
     /// <summary>
     /// The MappingType values that mark a weekly programme, and the name the source files its

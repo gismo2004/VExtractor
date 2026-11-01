@@ -64,4 +64,13 @@ public class AdditionalData
     public string TriggerModeParameterN { get; set; }
 
     public string History { get; set; }
+    public string BACnet_Gateway { get; set; }
+    public string BACnet_Gateway_Objekt { get; set; }
+    public string MOD_Bus_Gateway { get; set; }
+    public string MOD_Bus_Gateway_Objekt { get; set; }
+    public string KNX_Gateway { get; set; }
+    public string KNX_Gateway_Objekt { get; set; }
+    public string KNX_Conversion { get; set; }
+    public string LON_SNVT_Gateway { get; set; }
+    public string LON_SNVT_Gateway_Objekt { get; set; }
 }
