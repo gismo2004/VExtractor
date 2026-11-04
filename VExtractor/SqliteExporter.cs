@@ -168,8 +168,16 @@ public class SqliteExporter
     {
         var names = new Dictionary<int, string>();
         using var command = vDb.Database.GetDbConnection().CreateCommand();
-        command.CommandText = "SELECT EventTypeId, VIAAddress FROM vsmEventTypeExtension WHERE VIAAddress IS NOT NULL AND VIAAddress <> ''";
         if (command.Connection!.State != ConnectionState.Open) command.Connection.Open();
+        // A source database loaded by an older version lacks the table; the catalog then simply
+        // has no role names, which nothing depends on.
+        command.CommandText = "SELECT count(*) FROM sqlite_master WHERE name = 'vsmEventTypeExtension'";
+        if (Convert.ToInt64(command.ExecuteScalar()) == 0)
+        {
+            Console.WriteLine("  No role names: the source database predates them. Load it again to include them.");
+            return names;
+        }
+        command.CommandText = "SELECT EventTypeId, VIAAddress FROM vsmEventTypeExtension WHERE VIAAddress IS NOT NULL AND VIAAddress <> ''";
         using var reader = command.ExecuteReader();
         while (reader.Read()) names[reader.GetInt32(0)] = reader.GetString(1);
         return names;

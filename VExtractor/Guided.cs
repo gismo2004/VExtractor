@@ -295,8 +295,11 @@ public static class Guided
         var db = Path.Combine(dir, SourceDb);
         Environment.SetEnvironmentVariable("VEXTRACTOR_SOURCE_DB", db);
         Environment.SetEnvironmentVariable("VEXTRACTOR_SOURCE_DIR", dir);
-        if (File.Exists(db) && (!File.Exists(xml) || File.GetLastWriteTimeUtc(xml) <= File.GetLastWriteTimeUtc(db)))
+        var current = File.Exists(db) && SourceLoader.IsCurrent(db);
+        if (File.Exists(db) && (!File.Exists(xml) || (current && File.GetLastWriteTimeUtc(xml) <= File.GetLastWriteTimeUtc(db))))
         {
+            if (!current)
+                Console.WriteLine($"{db} was loaded by an older version; put {Definitions} beside it to load it again.");
             Console.WriteLine($"Using the prepared definitions: {db}");
             return true;
         }

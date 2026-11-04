@@ -19,6 +19,30 @@ namespace VExtractor;
 /// </summary>
 public static class SourceLoader
 {
+    /// <summary>
+    /// Raised whenever loading changes what lands in the source database, so that a source
+    /// database from an older version is loaded again rather than reused.
+    ///   2  the second dataset of the definition file (role names), and this marker itself
+    /// </summary>
+    public const int LoaderVersion = 2;
+
+    /// <summary>Whether a source database was loaded by this version of the loader.</summary>
+    public static bool IsCurrent(string sqlitePath)
+    {
+        try
+        {
+            using var connection = new SqliteConnection($"Data Source={sqlitePath};Mode=ReadOnly");
+            connection.Open();
+            using var command = connection.CreateCommand();
+            command.CommandText = "SELECT value FROM vextractor_source WHERE key = 'loader_version'";
+            return command.ExecuteScalar() is string value && value == LoaderVersion.ToString();
+        }
+        catch (SqliteException)
+        {
+            return false;
+        }
+    }
+
     public static void Load(string xmlPath, string sqlitePath)
     {
         Console.WriteLine($"Reading definitions from {xmlPath} ...");
@@ -81,6 +105,12 @@ public static class SourceLoader
             Console.WriteLine($"  {table.TableName}: {table.Rows.Count} rows");
         }
         AlignWithModel(connection, sqlitePath);
+        using (var mark = connection.CreateCommand())
+        {
+            mark.CommandText = "CREATE TABLE vextractor_source (key TEXT PRIMARY KEY, value TEXT NOT NULL); "
+                + $"INSERT INTO vextractor_source VALUES ('loader_version', '{LoaderVersion}')";
+            mark.ExecuteNonQuery();
+        }
         Console.WriteLine($"Source database written to {sqlitePath}");
     }
 
