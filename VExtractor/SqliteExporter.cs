@@ -163,6 +163,62 @@ public class SqliteExporter
         return dotted;
     }
 
+    /// <summary>The menu branch that lists a controller's one-shot commands.</summary>
+    private const string CommandTier = "DefaultSettings";
+
+    /// <summary>
+    /// The bytes a one-shot command sends, as hex, or null where the source does not define the
+    /// command well enough to send it.
+    ///
+    /// A command is a datapoint that is written with one fixed value. The source keeps that value
+    /// in the FunctionValue extension, and for a remote procedure in PrefixWrite, which wins where
+    /// both are stated. A command with neither sends zero: as many zero bytes as the datapoint
+    /// is long, none for a procedure of length 0. The value is sent raw, so a command whose
+    /// datapoint scales its value is only kept when that value is 0.
+    /// </summary>
+    internal static string? CommandData(EcnEventTypeDto dto, AdditionalData data)
+    {
+        var function = (data.FunctionValue ?? "").Trim();
+        // An enumeration is a command only for a value it names, anything else only with exactly
+        // one value definition: otherwise the source does not say what one value to send.
+        if (dto.EventType.EnumType)
+        {
+            if (!int.TryParse(function, NumberStyles.Integer, CultureInfo.InvariantCulture, out var key)
+                || !dto.EventValuesTypes.Any(v => v.EnumAddressValue == key))
+                return null;
+        }
+        else if (dto.EventValuesTypes.Count != 1) return null;
+
+        _ = int.TryParse(data.BlockLength, out var blockLength);
+        _ = int.TryParse(data.ByteLength, out var byteLength);
+        var procedure = data.FCWrite == "Remote_Procedure_Call";
+        if (procedure)
+        {
+            if (blockLength == 0) return "";
+            var prefix = HexDigits(data.PrefixWrite);
+            if (prefix is { Length: > 0 }) return prefix;
+        }
+
+        long value = 0;
+        var hex = function.StartsWith("0x", StringComparison.OrdinalIgnoreCase);
+        if (function.Length > 0 && !long.TryParse(hex ? function[2..] : function,
+                hex ? NumberStyles.HexNumber : NumberStyles.Integer, CultureInfo.InvariantCulture, out value))
+            return null;
+        var length = Math.Max(byteLength, 1);
+        if (value < 0 || length > 8 || (length < 8 && value >> (8 * length) != 0)) return null;
+        var scaled = !string.IsNullOrEmpty(dto.EventType.Conversion) && dto.EventType.Conversion != "NoConversion";
+        if (value != 0 && scaled && !procedure) return null;
+        return Convert.ToHexString(BitConverter.GetBytes(value), 0, length);
+    }
+
+    /// <summary>A hex string without its 0x, in upper case, or null when it is not hex.</summary>
+    private static string? HexDigits(string? text)
+    {
+        var digits = (text ?? "").Trim();
+        if (digits.StartsWith("0x", StringComparison.OrdinalIgnoreCase)) digits = digits[2..];
+        return digits.Length % 2 == 0 && digits.All(Uri.IsHexDigit) ? digits.ToUpperInvariant() : null;
+    }
+
     /// <summary>The role name of each datapoint that has one, by event type.</summary>
     private static Dictionary<int, string> LoadRoleNames(VDataBase vDb)
     {
@@ -656,6 +712,11 @@ public class SqliteExporter
                     datapoint_id INTEGER NOT NULL REFERENCES datapoint_defs(id),
                     tier TEXT,
                     circuit TEXT,
+                    -- Set where the controller lists the datapoint as a one-shot command (a
+                    -- reset to the delivered state, a restart, clearing a counter): the bytes
+                    -- the command sends with the datapoint's write code, as hex, '' for a
+                    -- command that sends none. NULL for everything else.
+                    command_data TEXT,
                     PRIMARY KEY (device_id, datapoint_id)
                 ) WITHOUT ROWID;
 
@@ -672,7 +733,7 @@ public class SqliteExporter
                 CREATE VIEW datapoints AS
                 SELECT dd.device_id, d.id, d.address, d.name, d.name_key, d.description_key,
                        d.byte_length, d.block_length, d.byte_position, d.bit_start, d.bit_length,
-                       d.conversion, d.unit, dd.tier, dd.circuit, d.entity_kind, d.parameter_type,
+                       d.conversion, d.unit, dd.tier, dd.circuit, dd.command_data, d.entity_kind, d.parameter_type,
                        d.min_value, d.max_value, d.stepping, d.fc_read, d.fc_write, d.prefix_read,
                        d.block_factor, d.sdk_data_type, d.conversion_factor, d.conversion_offset,
                        d.priority, d.mapping_type, d.level_text_stem, d.level_text_stem_dp,
@@ -879,7 +940,7 @@ public class SqliteExporter
             using var linkDatapoint = connection.CreateCommand();
             linkDatapoint.Transaction = tx;
             linkDatapoint.CommandText =
-                "INSERT OR REPLACE INTO device_datapoints (device_id, datapoint_id, tier, circuit) VALUES (@dev_id, @id, @tier, @circ)";
+                "INSERT OR REPLACE INTO device_datapoints (device_id, datapoint_id, tier, circuit, command_data) VALUES (@dev_id, @id, @tier, @circ, @cmd)";
             using var insertEnum = connection.CreateCommand();
             insertEnum.Transaction = tx;
             insertEnum.CommandText = "INSERT OR REPLACE INTO enums (event_type_id, val_key, text_key) VALUES (@etid, @vkey, @tkey)";
@@ -1159,6 +1220,11 @@ public class SqliteExporter
                 }
 
                 var tierByEventTypeId = TiersOf(groupIdsByEventTypeId, rootAddresses);
+                // The one-shot commands of a controller are the members of one menu branch,
+                // whatever other branch lists them as well.
+                var commandEventTypeIds = groupIdsByEventTypeId
+                    .Where(pair => pair.Value.Any(gid => TierOf(rootAddresses.GetValueOrDefault(gid)) == CommandTier))
+                    .Select(pair => pair.Key).ToHashSet();
 
                 Lap("group links, tiers, circuits");
                 // Display conditions
@@ -1241,6 +1307,8 @@ public class SqliteExporter
                     Bind(linkDatapoint, "@id", etId);
                     Bind(linkDatapoint, "@tier", string.IsNullOrEmpty(tier) ? null : tier);
                     Bind(linkDatapoint, "@circ", string.IsNullOrEmpty(circuit) ? null : circuit);
+                    Bind(linkDatapoint, "@cmd",
+                        commandEventTypeIds.Contains(etId) ? CommandData(evTypeDto, additionalData) : null);
                     linkDatapoint.ExecuteNonQuery();
                     Lap("datapoint sql");
                 }
@@ -1544,8 +1612,10 @@ public class SqliteExporter
     ///      all/any groups they are, and every comparison operator
     ///   4  real enum keys; default_value, value_type, quick_check, role and the gateway columns
     ///      on datapoint_defs; event_optimisation on devices
+    ///   5  command_data on device_datapoints: the controller's one-shot commands and what
+    ///      each of them sends
     /// </summary>
-    public const int CatalogSchemaVersion = 4;
+    public const int CatalogSchemaVersion = 5;
 
     /// <summary>
     /// The MappingType values that mark a weekly programme, and the name the source files its
