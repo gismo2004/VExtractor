@@ -149,6 +149,18 @@ An installed copy of the software with its SQL Server database also works, witho
 point `VEXTRACTOR_CONNSTR` at the server. That path is not the supported one and is not what the
 README describes.
 
+## Wrong texts in the source
+
+Some value texts are wrong in the source itself, in some languages and not in others.
+`SqliteExporter.TextCorrections` repairs the known ones: each entry names a label, the label
+whose text it wrongly carries, and a label whose text it should carry. No wording is written
+here, so one entry covers every affected language, and a language without the error is not
+touched. An entity's state is this text, so never widen an entry to languages that are right.
+
+`VExtractor textcheck` lists candidates by comparing languages with each other; it needs German
+and several more text files. Most of what it prints are synonyms. It is for whoever maintains
+the list, not part of a build.
+
 ## Things that are easy to get wrong
 
 - **Load the source tables once, look up in memory.** The controller loop used to query the

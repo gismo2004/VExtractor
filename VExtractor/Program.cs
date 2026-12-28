@@ -22,6 +22,7 @@ if (args[0] is "-h" or "--help" or "help")
     Console.WriteLine("  VExtractor devices [language]                    list controllers and system ids");
     Console.WriteLine("  VExtractor sqlite <out.db> <ids|all> [languages] build the catalog");
     Console.WriteLine("  VExtractor load <DPDefinitions.xml> <source.db>  definitions -> source database");
+    Console.WriteLine("  VExtractor textcheck [languages]                 value texts that look mistranslated");
     Console.WriteLine();
     Console.WriteLine("VEXTRACTOR_SOURCE_DIR and VEXTRACTOR_SOURCE_DB say where prepare put things.");
     return 0;
@@ -86,6 +87,23 @@ if (args.Length > 0 && args[0].ToLowerInvariant() == "devices")
     using var listDb = new VDataBase();
     SqliteExporter.ListDevices(listDb, args.Length > 1 ? args[1] : "de");
     return 0;
+}
+
+// textcheck [languages]: value texts that look mistranslated, for review. Reads the text files
+// that are there; without languages it takes every one found.
+if (args.Length > 0 && args[0].ToLowerInvariant() == "textcheck")
+{
+    var known = new[] { "de", "en", "fr", "it", "es", "nl", "pl", "da", "sv", "cs", "ru", "tr", "hu", "hr", "no", "sk", "ro", "lt" };
+    var checkLanguages = (args.Length > 1 && !string.IsNullOrWhiteSpace(args[1])
+            ? args[1].Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries)
+            : known)
+        .Where(l => File.Exists(DataHelper.GetTranslationFilePath($"Textresource_{l}.xml"))).ToList();
+    if (!checkLanguages.Contains("de") || checkLanguages.Count < 4)
+    {
+        Console.Error.WriteLine("textcheck compares languages with each other: it needs German and at least three more.");
+        return 1;
+    }
+    return SqliteExporter.CheckTexts(checkLanguages);
 }
 
 Console.WriteLine($"Starting extraction for identifier: {identifier}, culture: {culture}");

@@ -546,8 +546,125 @@ public class SqliteExporter
             var byLabel = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var group in rows.Where(a => cultureId == null || a.CultureId == cultureId.Id).GroupBy(a => a.Label))
                 byLabel.TryAdd(group.Key, group.First().Value);
+            ApplyTextCorrections(byLabel);
             return new Texts(rows.Select(t => t.Label).Distinct().ToList(), byLabel);
         })).Value;
+    }
+
+    /// <summary>
+    /// A value text that some language files carry wrongly: <c>Label</c> holds the text that
+    /// belongs to <c>CarriesTextOf</c>, and <c>TakesTextOf</c> is a label with the meaning it
+    /// should have.
+    /// </summary>
+    private sealed record TextCorrection(string Label, string CarriesTextOf, string TakesTextOf);
+
+    // The list names labels only, never a wording: the replacement is the source's own text for
+    // another label, so one entry repairs every affected language and none needs a translation
+    // written here. A language that does not carry the wrong text is left exactly as it is, and
+    // so is one that has no text for the replacement.
+    private static readonly TextCorrection[] TextCorrections =
+    {
+        // The diverter valve's "hot water" position reads "not available" in several languages.
+        new("viessmann.eventvaluetype.WPR_RelaisStatus_3W_VentilHeizen_WW1~1",
+            "viessmann.eventvaluetype.Allgemein_Mischer_Vorhanden~1",
+            "viessmann.eventvaluetype.Neptun_Umschaltventil~3"),
+        new("viessmann.eventvaluetype.WPR_RelaisStatus_3W_VentilHeizen_WW2~1",
+            "viessmann.eventvaluetype.Allgemein_Mischer_Vorhanden~1",
+            "viessmann.eventvaluetype.Neptun_Umschaltventil~3"),
+    };
+
+    private static void ApplyTextCorrections(Dictionary<string, string> byLabel)
+    {
+        foreach (var c in TextCorrections)
+        {
+            if (byLabel.TryGetValue(c.Label, out var has)
+                && byLabel.TryGetValue(c.CarriesTextOf, out var wrong)
+                && byLabel.TryGetValue(c.TakesTextOf, out var right)
+                && !string.IsNullOrWhiteSpace(right)
+                && string.Equals(has.Trim(), wrong.Trim(), StringComparison.OrdinalIgnoreCase))
+                byLabel[c.Label] = right;
+        }
+    }
+
+    /// <summary>
+    /// Lists value texts that look mistranslated, for a person to review. A label is listed
+    /// when a language gives it the text that language normally uses for a different German
+    /// text, while at least two other languages translate the two differently. Most of what it
+    /// lists are synonyms; a real error becomes an entry in <see cref="TextCorrections"/>.
+    /// It needs German and several more languages to say anything.
+    /// </summary>
+    public static int CheckTexts(List<string> cultures)
+    {
+        const string marker = ".eventvaluetype.";
+        static string Norm(string? s) =>
+            System.Text.RegularExpressions.Regex.Replace((s ?? "").Trim().ToLowerInvariant(), @"\s+", " ");
+
+        var german = TextsFor("de");
+        var keys = german.Labels
+            .Where(l => l.Contains(marker, StringComparison.OrdinalIgnoreCase) && Norm(german.ByLabel.GetValueOrDefault(l)) != "")
+            .ToList();
+        var de = keys.ToDictionary(k => k, k => Norm(german.ByLabel[k]), StringComparer.OrdinalIgnoreCase);
+
+        // Per language: each label's text, and how often a German text is given each translation.
+        var text = new Dictionary<string, Dictionary<string, string>>();
+        var byGerman = new Dictionary<string, Dictionary<string, Dictionary<string, int>>>();
+        var byText = new Dictionary<string, Dictionary<string, Dictionary<string, int>>>();
+        var languages = cultures.Where(c => c != "de").OrderBy(c => c, StringComparer.Ordinal).ToList();
+        foreach (var lang in languages.ToList())
+        {
+            var t = keys.ToDictionary(k => k, k => Norm(TextsFor(lang).ByLabel.GetValueOrDefault(k)), StringComparer.OrdinalIgnoreCase);
+            // A language with hardly any value texts cannot contradict or confirm anything.
+            if (t.Values.Count(v => v != "") < keys.Count / 2) { languages.Remove(lang); continue; }
+            text[lang] = t;
+            var g2t = byGerman[lang] = new(StringComparer.Ordinal);
+            var t2g = byText[lang] = new(StringComparer.Ordinal);
+            foreach (var k in keys)
+            {
+                if (t[k] == "") continue;
+                Count(g2t, de[k], t[k]);
+                Count(t2g, t[k], de[k]);
+            }
+        }
+
+        static void Count(Dictionary<string, Dictionary<string, int>> map, string a, string b)
+        {
+            if (!map.TryGetValue(a, out var inner)) map[a] = inner = new(StringComparer.Ordinal);
+            inner[b] = inner.GetValueOrDefault(b) + 1;
+        }
+        static KeyValuePair<string, int> Usual(Dictionary<string, int> counts) =>
+            counts.OrderByDescending(c => c.Value).ThenBy(c => c.Key, StringComparer.Ordinal).First();
+
+        var found = 0;
+        foreach (var k in keys)
+        {
+            var likeOther = new SortedDictionary<string, List<string>>(StringComparer.Ordinal);
+            foreach (var lang in languages)
+            {
+                var t = text[lang][k];
+                if (t == "" || t == de[k]) continue;
+                var other = Usual(byText[lang][t]);
+                if (other.Key != de[k] && other.Value >= 5 && byText[lang][t].GetValueOrDefault(de[k]) <= 2
+                    && Usual(byGerman[lang][other.Key]).Key == t)
+                {
+                    if (!likeOther.TryGetValue(other.Key, out var list)) likeOther[other.Key] = list = new();
+                    list.Add(lang);
+                }
+            }
+            foreach (var (other, same) in likeOther)
+            {
+                var differ = languages.Where(l => !same.Contains(l) && text[l][k] != ""
+                    && byGerman[l].TryGetValue(other, out var c) && Usual(c).Key != text[l][k]).ToList();
+                if (differ.Count < 2) continue;
+                found++;
+                Console.WriteLine(k[(k.IndexOf(marker, StringComparison.OrdinalIgnoreCase) + marker.Length)..]);
+                Console.WriteLine($"    de: {german.ByLabel[k]}");
+                Console.WriteLine($"    reads like \"{other}\" in {string.Join(",", same)}: {TextsFor(same[0]).ByLabel[k]}");
+                Console.WriteLine($"    but not in {string.Join(",", differ)}: {TextsFor(differ[0]).ByLabel[k]}");
+            }
+        }
+        Console.WriteLine();
+        Console.WriteLine($"{found} to review, from {keys.Count} value texts in de,{string.Join(",", languages)}.");
+        return 0;
     }
 
     public static void Export(VDataBase vDb, string dbPath, List<string> identifiers, List<string> cultures)
