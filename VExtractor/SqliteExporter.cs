@@ -545,7 +545,7 @@ public class SqliteExporter
             var cultureId = db.EcnCultures.AsNoTracking().FirstOrDefault(a => a.Name.Equals(culture));
             var byLabel = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
             foreach (var group in rows.Where(a => cultureId == null || a.CultureId == cultureId.Id).GroupBy(a => a.Label))
-                byLabel.TryAdd(group.Key, group.First().Value);
+                byLabel.TryAdd(group.Key, RepairEncoding(group.First().Value));
             ApplyTextCorrections(byLabel);
             return new Texts(rows.Select(t => t.Label).Distinct().ToList(), byLabel);
         })).Value;
@@ -572,6 +572,23 @@ public class SqliteExporter
             "viessmann.eventvaluetype.Allgemein_Mischer_Vorhanden~1",
             "viessmann.eventvaluetype.Neptun_Umschaltventil~3"),
     };
+
+    private static readonly System.Text.Encoding Windows1252 = System.Text.CodePagesEncodingProvider.Instance
+        .GetEncoding(1252, System.Text.EncoderFallback.ExceptionFallback, System.Text.DecoderFallback.ExceptionFallback)!;
+    private static readonly System.Text.Encoding StrictUtf8 = new System.Text.UTF8Encoding(false, true);
+
+    /// <summary>
+    /// A few texts were stored as UTF-8 that had been read as Windows-1252, so an umlaut or a
+    /// dash shows as two or three odd characters. Such a text turns back into valid UTF-8 when
+    /// it is written out as Windows-1252 again; a correctly stored text with characters beyond
+    /// ASCII does not, and is returned as it is.
+    /// </summary>
+    private static string RepairEncoding(string value)
+    {
+        if (string.IsNullOrEmpty(value) || value.All(c => c < 0x80)) return value;
+        try { return StrictUtf8.GetString(Windows1252.GetBytes(value)); }
+        catch (ArgumentException) { return value; }
+    }
 
     private static void ApplyTextCorrections(Dictionary<string, string> byLabel)
     {
